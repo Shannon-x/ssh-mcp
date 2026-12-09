@@ -1,4 +1,4 @@
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { McpServer, ServerContext } from '@modelcontextprotocol/server';
 import { tracer } from '../observability/tracer.js';
 import type { ConnectionRegistry } from '../ssh/connection-registry.js';
 import type { PolicyEngine, PolicyResource } from '../policy/engine.js';
@@ -12,6 +12,17 @@ import type { LocalPathContext } from './local-path.js';
 import type { ConfigReloader } from '../config/reload.js';
 import { ApprovalGrants } from '../guard/approval-grants.js';
 import type { CommandResult, ToolContext, PolicyEvaluation, CommandClass } from '../types.js';
+
+/**
+ * The JSON-RPC id of the request a tool handler is serving, for the audit record.
+ *
+ * One place, because two handlers read it and the v2 migration moved it (v1 had
+ * `extra.requestId`); a wrong path here does not fail anything, it just audits every
+ * call as request 0. `0` stands for "no request", the in-process callers that have none.
+ */
+export function requestIdOf(mcpCtx: ServerContext | undefined): string | number {
+  return mcpCtx?.mcpReq?.id ?? 0;
+}
 
 /**
  * What we know about a request while it is being processed, so a failure can be
@@ -53,8 +64,6 @@ export class PolicyRefusedError extends Error {
 
 export interface ToolDeps {
   server: McpServer;
-  /** Shared across all MCP sessions; production supplies a durable store. */
-  quota?: CommandQuota;
   registry: ConnectionRegistry;
   policy: PolicyEngine;
   audit: AuditStore;
@@ -74,6 +83,14 @@ export interface ToolDeps {
    * refuses.
    */
   reloader?: ConfigReloader;
+  /**
+   * The one command quota the server shares across every MCP server it builds. Under
+   * HTTP each session gets its own McpServer, and a quota built per server started
+   * every new session from zero, so `commandQuotaPerDay` bounded a session rather
+   * than the profile. main() always passes it; it is optional only for test harnesses
+   * that build a single tool layer, where a quota of its own is the same thing.
+   */
+  quota?: CommandQuota;
 }
 
 /**
@@ -367,8 +384,8 @@ export function createPipeline({ server, registry, policy, audit, quota: supplie
     });
   }
 
-  function makeCtx(extra: any, profile?: string, session?: string): ToolContext {
-    return { requestId: extra?.requestId ?? 0, profile, session };
+  function makeCtx(mcpCtx: ServerContext | undefined, profile?: string, session?: string): ToolContext {
+    return { requestId: requestIdOf(mcpCtx), profile, session };
   }
 
   /**
@@ -406,11 +423,15 @@ export function createPipeline({ server, registry, policy, audit, quota: supplie
     return registry.listAllProfiles().find((p) => p.name === profileName)?.user ?? '(unresolved)';
   }
 
-  function makeProgressSender(extra: any): ((bytes: number, tail: string) => void) | undefined {
-    const token = extra?._meta?.progressToken;
-    if (token === undefined) return undefined;
+  function makeProgressSender(mcpCtx: ServerContext | undefined): ((bytes: number, tail: string) => void) | undefined {
+    const token = mcpCtx?.mcpReq?._meta?.progressToken;
+    if (!mcpCtx || token === undefined) return undefined;
+    const { signal, notify } = mcpCtx.mcpReq;
     return (bytes, tail) => {
-      extra.sendNotification({
+      // v1's sendNotification dropped a notification for a cancelled request; v2's
+      // notify does not, so output that arrives after a cancel would still stream.
+      if (signal.aborted) return;
+      notify({
         method: 'notifications/progress',
         params: { progressToken: token, progress: bytes, message: tail },
       }).catch(() => {});
@@ -424,7 +445,6 @@ export function createPipeline({ server, registry, policy, audit, quota: supplie
     profileName: string;
     onProgress?: (bytes: number, tail: string) => void;
     abortSignal?: AbortSignal;
-    extra: any;
     /**
      * Append detail that only exists once the operation has started, so the
      * audit record describes what actually happened.
@@ -450,7 +470,12 @@ export function createPipeline({ server, registry, policy, audit, quota: supplie
     failureClass: CommandClass;
     profile?: string;
     session?: string;
-    extra: any;
+    /**
+     * The SDK's context for the request being served. Called `mcpCtx` in every handler,
+     * so `ctx` stays free for this module's ToolContext and the transfer tools'
+     * LocalPathContext.
+     */
+    mcpCtx: ServerContext | undefined;
     /** Reject anything the policy engine did not classify as this. */
     enforceClass?: CommandClass;
     /**
@@ -485,9 +510,9 @@ export function createPipeline({ server, registry, policy, audit, quota: supplie
     opts: AuditedOpts,
     run: (rt: RunContext) => Promise<{ audited: CommandResult; output: ToolResult }>,
   ): Promise<ToolResult> {
-    const ctx = makeCtx(opts.extra, opts.profile, opts.session);
-    const onProgress = makeProgressSender(opts.extra);
-    const abortSignal = opts.extra?.signal;
+    const ctx = makeCtx(opts.mcpCtx, opts.profile, opts.session);
+    const onProgress = makeProgressSender(opts.mcpCtx);
+    const abortSignal = opts.mcpCtx?.mcpReq?.signal;
 
     // Named before the try because `auditFailure` needs something to file the record
     // under even when resolution itself is what failed. Reassigned to the resolved name as
@@ -558,7 +583,7 @@ export function createPipeline({ server, registry, policy, audit, quota: supplie
       };
 
       const { audited, output } = await run({
-        conn, command: effective, profileName, onProgress, abortSignal, extra: opts.extra,
+        conn, command: effective, profileName, onProgress, abortSignal,
         refineCommand,
       });
 
@@ -576,16 +601,18 @@ export function createPipeline({ server, registry, policy, audit, quota: supplie
   /** Run a command over the connection and report it verbatim to the client. */
   function execAndReport(opts: { stdin?: string } = {}) {
     return async (rt: RunContext) => {
+      // The sudo password is the one secret that can plausibly end up in this
+      // output (GHSA-9m75-x2ch-j4jr): it is written onto the very channel the
+      // command reads. Scrub it here whatever the exec path was, from the
+      // progress notifications as well as from the result.
+      const sudoPassword = rt.conn.getSudoPassword?.();
+      const literalSecrets = sudoPassword ? [sudoPassword] : undefined;
       const audited = await rt.conn.exec(rt.command, {
         stdin: opts.stdin,
         onProgress: rt.onProgress,
+        literalSecrets,
         abortSignal: rt.abortSignal,
       });
-      // The sudo password is the one secret that can plausibly end up in this
-      // output (GHSA-9m75-x2ch-j4jr): it is written onto the very channel the
-      // command reads. Scrub it here whatever the exec path was.
-      const sudoPassword = rt.conn.getSudoPassword?.();
-      const literalSecrets = sudoPassword ? [sudoPassword] : undefined;
       return { audited, output: commandOutput(audited, { literalSecrets }) };
     };
   }

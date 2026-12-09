@@ -1,9 +1,8 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'http';
 import { randomUUID, timingSafeEqual } from 'crypto';
 import { isIP } from 'net';
-import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { NodeStreamableHTTPServerTransport } from '@modelcontextprotocol/node';
+import { isInitializeRequest, type McpServer } from '@modelcontextprotocol/server';
 import type { ConnectionRegistry } from '../ssh/connection-registry.js';
 import { SERVER_VERSION } from '../version.js';
 import { OperatorError } from '../errors.js';
@@ -457,7 +456,7 @@ export async function startHttpServer(
 
   interface Session {
     id?: string;
-    transport: StreamableHTTPServerTransport;
+    transport: NodeStreamableHTTPServerTransport;
     server: McpServer;
     lastActivity: number;
     finiteInFlight: number;
@@ -696,7 +695,7 @@ export async function startHttpServer(
     let session: Session | undefined;
     try {
       mcp = await createMcpServer();
-      const transport = new StreamableHTTPServerTransport({
+      const transport = new NodeStreamableHTTPServerTransport({
         sessionIdGenerator: () => randomUUID(),
         enableDnsRebindingProtection: true,
         allowedHosts,
@@ -951,6 +950,7 @@ export async function startHttpServer(
           user: p.user,
           role: p.role,
           readOnly: p.readOnly,
+          sshConfigHost: p.sshConfigHost,
         })),
         mcpSessions: sessionStats(),
       }));

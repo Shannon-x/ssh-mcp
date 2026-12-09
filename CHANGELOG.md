@@ -1,5 +1,60 @@
 # ssh-mcp
 
+## 2.32.0
+
+### Minor Changes
+
+- [#382](https://github.com/tufantunc/ssh-mcp/pull/382) [`c88cc42`](https://github.com/tufantunc/ssh-mcp/commit/c88cc42c006d1ae565b0cfb9276bdacd6b252965) Thanks [@CvH](https://github.com/CvH)! - `list-connections` and `ssh://connections` now show a profile's `workdir` when one is set (`ssh://connections/{profile}` already did). Add an optional single-line `description` to `[[profiles]]`. Clients can read the note in `list-connections`, `ssh://connections`, and `ssh://connections/{profile}`. After a config reload, the next discovery call shows the updated note without reconnecting.
+
+### Patch Changes
+
+- [#373](https://github.com/tufantunc/ssh-mcp/pull/373) [`7b39d25`](https://github.com/tufantunc/ssh-mcp/commit/7b39d259ee503416433fe60be0552b7763827198) Thanks [@paulcakeface](https://github.com/paulcakeface)! - `sftp-download` now says when a file is not plain UTF-8 text. The contents are returned as before, with bytes that are not UTF-8 shown as U+FFFD, and the result ends with `[not plain UTF-8 text: ...]` naming what was found (invalid UTF-8, NUL bytes). The tool's description says the same and points to `sftp-download-file` for a byte-exact copy.
+
+- [#371](https://github.com/tufantunc/ssh-mcp/pull/371) [`eb90735`](https://github.com/tufantunc/ssh-mcp/commit/eb9073555eca686648867d714f79984c97f8a6f6) Thanks [@paulcakeface](https://github.com/paulcakeface)! - When a command's output passes `commandMaxOutputBytes` (or a profile's `maxOutputBytes`), the result now ends with a line saying how much was dropped and from which end, for example `[output truncated: stdout omitted 282 characters from the start]`, instead of dropping it silently. Commands run inside a `session` are not covered yet.
+
+- [#369](https://github.com/tufantunc/ssh-mcp/pull/369) [`53b15a0`](https://github.com/tufantunc/ssh-mcp/commit/53b15a0867fb7f79c0bb3fe11f2169cb7d2d8bba) Thanks [@paulcakeface](https://github.com/paulcakeface)! - Enable TCP_NODELAY on SSH connections to reduce request/acknowledgement latency, particularly for SFTP.
+
+## 2.31.1
+
+### Patch Changes
+
+- [#375](https://github.com/tufantunc/ssh-mcp/pull/375) [`544bdca`](https://github.com/tufantunc/ssh-mcp/commit/544bdca5371b142dbeb4666be9dd48b0873ab7a9) Thanks [@tufantunc](https://github.com/tufantunc)! - Over the HTTP transport, `commandQuotaPerDay` is now counted per profile across every MCP session, as the README describes. Each HTTP session builds its own MCP server, and each one kept its own count, so a new session started the profile's 24-hour window over. stdio is unchanged: it has one session.
+
+## 2.31.0
+
+### Minor Changes
+
+- [#364](https://github.com/tufantunc/ssh-mcp/pull/364) [`0df302d`](https://github.com/tufantunc/ssh-mcp/commit/0df302dc5cbaef0ba354b92c969b1957a0641474) Thanks [@glanzel](https://github.com/glanzel)! - **Node 18 is no longer supported.** The server now runs on the split v2 MCP SDK (`@modelcontextprotocol/server` for the server and `@modelcontextprotocol/node` for the Streamable HTTP transport) instead of `@modelcontextprotocol/sdk` v1, and the v2 packages require Node 20 or newer; `engines` now says `>=20.6.0`. The published Docker image already used Node 22.
+  
+  What stays the same: the server still answers the 2025-era `initialize` handshake and offers no newer revision, still asks for approval with `elicitInput()` and still refuses when a client cannot answer, and policy, quotas, role bindings, host groups, the denylist, OPA and `client-tool` decide exactly as before. Every tool keeps its name, description, annotations and input schema properties.
+  
+  What a client or an operator can see change, all from the SDK:
+  
+  - **A call to a tool that does not exist** is answered with a JSON-RPC error (`-32602`, `Tool <name> not found`) instead of a tool result with `isError: true`, as the 2025-11-25 spec has it.
+  - **Refusal text loses its `MCP error -32602: ` prefix.** An input the server refuses (a command with a line break or a null byte, a reserved `sftp:`/`session:` prefix, an empty or over-long command, a bad path) now reads, for example, `Command cannot contain a null byte`, in the tool result and in the audit record's `error` field alike. A log or SIEM rule anchored on the old prefix needs updating; one that matches the message itself does not. Schema validation failures are worded slightly differently too.
+  - **`tools/list`** declares each input schema as JSON Schema 2020-12 rather than draft-07, and no longer sends `execution: { taskSupport: "forbidden" }` on every tool.
+  - **stdio:** when stdin closes, requests already read are answered before the process exits, for up to 5 seconds, instead of racing the exit; and the process now also exits when the transport closes on its own (a stdout write error, or a single message over the SDK's 10 MB limit) rather than staying up with nobody to answer.
+  
+  This is the groundwork for the `2026-07-28` revision; that revision is not offered yet.
+
+### Patch Changes
+
+- [#357](https://github.com/tufantunc/ssh-mcp/pull/357) [`cb45896`](https://github.com/tufantunc/ssh-mcp/commit/cb45896f70aec1e2650dbd20915c82331426e3fe) Thanks [@dependabot](https://github.com/apps/dependabot)! - Update OpenTelemetry to 0.301: `@opentelemetry/sdk-node` and `@opentelemetry/exporter-trace-otlp-http` go from `^0.300.0` to `^0.301.2`, the only part of this bump that changes what `npm i ssh-mcp` resolves, since a caret on a 0.x version does not reach the next minor. The lockfile also moves `@opentelemetry/resources` and the other 3.x OpenTelemetry packages to 3.1.1, `@opentelemetry/semantic-conventions` to 1.45.0 and `import-in-the-middle` to 3.6.0, all inside ranges already declared. No package is added or removed, and `npm audit --omit=dev` reports nothing.
+
+## 2.30.0
+
+### Minor Changes
+
+- [#355](https://github.com/tufantunc/ssh-mcp/pull/355) [`e6565f6`](https://github.com/tufantunc/ssh-mcp/commit/e6565f6cc3c8c755482ef0a75e3f18863351dc67) Thanks [@tufantunc](https://github.com/tufantunc)! - Profiles can take their host, port, user, key, connect timeout and jump host from `~/.ssh/config` with `sshConfigHost = "<alias>"`. The file is read as data: directives that would run a local command or change how the host is reached (`ProxyCommand`, `Match exec`, `LocalCommand`, …) fail the config load instead of being skipped, `Include` is limited to `~/.ssh` and the directories listed in `[defaults] sshConfigIncludeRoots` (for OrbStack's or Colima's ssh config), and host-key settings in the file are ignored. Lines OpenSSH would read differently, such as a quoted keyword or a directive with an empty value, fail the load too. `defaults.transferRoot` must be separate from the ssh config files read, the file `sshConfigPath` names and the `sshConfigIncludeRoots` directories, even before a profile uses them, so a transfer cannot rewrite them. Group, role and policy stay in `config.toml`.
+  
+  A key from `IdentityFile` is used alongside the SSH agent rather than in its place, and under `auth = "agent"` (the default when config.toml sets no `auth`, or written by hand with a `keyRef`) an encrypted key with no passphrase set is now skipped with a one-line notice while an agent is available, where it used to fail the connection.
+
+### Patch Changes
+
+- [#350](https://github.com/tufantunc/ssh-mcp/pull/350) [`f247641`](https://github.com/tufantunc/ssh-mcp/commit/f247641343f72495aff862b7687bace611f8b29e) Thanks [@tufantunc](https://github.com/tufantunc)! - The audit record of a call that fails after it was approved now names the approver. A failure from that point on, such as a connection dropping while an approved command runs or the daily quota refusing it, used to be recorded without one, although the command may already have changed the host. This applies to elicitation, `client-tool` and approval-grant approvals alike.
+
+- [#354](https://github.com/tufantunc/ssh-mcp/pull/354) [`c1f25cd`](https://github.com/tufantunc/ssh-mcp/commit/c1f25cda172062b52007c10e99aefad7f69fcb71) Thanks [@tufantunc](https://github.com/tufantunc)! - Progress notifications for a running command now use the same redaction options as the command's final result.
+
 ## 2.29.0
 
 ### Minor Changes
