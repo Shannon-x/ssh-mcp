@@ -9,6 +9,7 @@ export const CONNECTION_FIELDS: readonly (keyof Profile)[] = [
   'auth',
   'keyRef',
   'keychainEntry',
+  'sshConfigHost',
   'cert',
   'via',
   'trustedHostKey',
@@ -41,6 +42,11 @@ export const POLICY_FIELDS: readonly (keyof Profile)[] = [
   // Read when dialling, from the live profile: a connection that is up has nothing to lose by
   // the change, and the next login uses the new value.
   'connectTimeoutMs',
+];
+
+/** Shown in discovery only, from the live profile: the next discovery call shows the change. */
+export const DISPLAY_FIELDS: readonly (keyof Profile)[] = [
+  'description',
 ];
 
 export interface ProfileChange {

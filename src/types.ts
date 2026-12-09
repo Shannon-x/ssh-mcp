@@ -10,12 +10,16 @@ export type OutputTruncation = 'head' | 'tail';
 
 export interface Profile {
   name: string;
+  /** Single-line note shown to clients during profile discovery. */
+  description?: string;
   host: string;
   port: number;
   user: string;
   auth: AuthMethod;
   keyRef?: string;
   keychainEntry?: string;
+  /** Host alias to look up in the ssh config; fills what the profile leaves unset. */
+  sshConfigHost?: string;
   via?: string;
   /** Explicit policy tier (prod | staging | dev | custom). */
   group?: string;
@@ -78,6 +82,10 @@ export interface Profile {
 
 export interface Defaults {
   defaultProfile?: string;
+  /** ssh config file to read for profiles that set sshConfigHost; default ~/.ssh/config. */
+  sshConfigPath?: string;
+  /** Directories an ssh config `Include` may read from besides `~/.ssh`. */
+  sshConfigIncludeRoots?: string[];
   sessionMaxPerConnection: number;
   sessionIdleTimeoutMs: number;
   sessionBackgroundMaxMs: number;
@@ -176,12 +184,24 @@ export interface ExecOpts {
   stdin?: string;
   timeoutMs?: number;
   onProgress?: (bytesReceived: number, recentOutput: string) => void;
+  /**
+   * Values to scrub verbatim from the output sent with `onProgress`, the same
+   * ones the caller scrubs from the final result, so a progress notification
+   * never carries what the result would have redacted.
+   */
+  literalSecrets?: string[];
   abortSignal?: AbortSignal;
 }
 
 export interface CommandResult {
   stdout: string;
   stderr: string;
+  /** Output discarded by the exec buffer, in characters (UTF-16 code units, as the cap counts them), before redaction. */
+  truncation?: {
+    mode: OutputTruncation;
+    stdoutOmittedChars: number;
+    stderrOmittedChars: number;
+  };
   exitCode: number;
   durationMs: number;
   cwd?: string;

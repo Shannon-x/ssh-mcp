@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { LINE_BREAKS } from './line-breaks.js';
 
 const authMethodSchema = z.enum(['agent', 'key', 'password', 'keychain']);
 const approvalModeSchema = z.enum(['auto', 'ask-destructive', 'ask-all', 'deny', 'client-tool']);
@@ -102,6 +103,10 @@ function checkReservedKeys(
 
 export const defaultsSchema = z.object({
   defaultProfile: z.string().optional(),
+  // Read only if some profile sets sshConfigHost; defaults to ~/.ssh/config.
+  sshConfigPath: z.string().trim().min(1).optional(),
+  // Directories an ssh config Include may read from besides ~/.ssh (e.g. ~/.orbstack/ssh).
+  sshConfigIncludeRoots: z.array(z.string().trim().min(1)).optional(),
   sessionMaxPerConnection: z.number().int().positive().default(5),
   // 0 = unlimited, as in commandMaxChars below: a session is then bounded only by
   // the connection, not by a clock. Needed for jobs that legitimately run for days.
@@ -162,12 +167,17 @@ export const defaultsSchema = z.object({
 
 export const profileSchema = z.object({
   name: z.string().min(1),
+  description: z.string().refine(
+    (text) => !LINE_BREAKS.test(text),
+    'description must be a single line',
+  ).optional(),
   host: z.string().min(1),
   port: z.number().int().min(1).max(65535).default(22),
   user: z.string().min(1),
   auth: authMethodSchema.default('agent'),
   keyRef: z.string().optional(),
   keychainEntry: z.string().optional(),
+  sshConfigHost: z.string().trim().min(1, 'sshConfigHost cannot be empty').optional(),
   via: z.string().optional(),
   // Drives the role-binding tier. Without it the tier is guessed from the
   // profile name, and an unrecognised name resolves to the strictest tier.
