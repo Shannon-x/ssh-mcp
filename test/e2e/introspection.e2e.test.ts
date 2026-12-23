@@ -49,11 +49,11 @@ const TOOL_COUNT = 16;
 const TOOL_DESCRIPTIONS: Record<string, string> = {
   "list-connections": "List all configured SSH profiles and their connection status. Use this to discover available hosts before running commands.",
   "list-sessions": "List active sessions for a given SSH profile.",
-  "open-session": "Open a named session on a remote host. Use type=\"interactive\" for stateful shell (CWD/env persists between commands) or type=\"background\" for long-running processes.",
+  "open-session": "Open a named session on a remote host. Use type=\"interactive\" for stateful shell (CWD/env persists between commands) or type=\"background\" for long-running processes. A background session returns as soon as its command has started, without waiting for it to finish: to start the same action on several profiles at nearly the same time, open one background session per profile back to back. A background session is removed as soon as its command exits, and its output with it, so read-session-output sees output only while the command is still running: check the outcome of a short command with a separate command afterwards.",
   "close-session": "Close a named session. A background session's command is signalled on the host (INT, then TERM, then KILL) before its channel is dropped; an interactive session's shell is ended. The response says so if the command could not be signalled or had not stopped in time.",
   "read-session-output": "Read recent output from a background session (e.g., tail -f logs).",
   "read-command": "Execute a READ-ONLY command from an allowlist (ls, cat, grep, find, stat, df, etc.). This tool does NOT modify the system. Prefer this tool for all read operations. Single-line only: a command containing a line break is refused, so upload a multi-line script with sftp-upload and run it by path.",
-  "run-command": "Execute an arbitrary shell command on the remote server. May modify the system. Commands classified destructive or privileged go through the approval gate; approvalPolicy on the profile decides whether that is a prompt, an automatic allow, or a refusal. Single-line only: a command containing a line break is refused, so upload a multi-line script with sftp-upload and run it by path.",
+  "run-command": "Execute an arbitrary shell command on the remote server. May modify the system. Commands classified destructive or privileged go through the approval gate; approvalPolicy on the profile decides whether that is a prompt, an automatic allow, or a refusal. Single-line only: a command containing a line break is refused, so upload a multi-line script with sftp-upload and run it by path. It waits for the command to finish, and clients may run calls to a tool that is not read-only one at a time even when they are sent together; to start a command on several profiles at once, use open-session with type=\"background\".",
   "destructive-command": "Execute a shell command on a profile with approvalPolicy = \"client-tool\", where calling this tool is the approval: the MCP client asks the user before the call runs. Use it when run-command refuses a destructive or privileged command with APPROVAL_VIA_TOOL; it takes the same arguments. On a profile with any other approvalPolicy it runs nothing and points back at run-command (CLIENT_TOOL_ONLY). Single-line only: a command containing a line break is refused, so upload a multi-line script with sftp-upload and run it by path.",
   "privileged-command": "Execute a command with sudo elevation. Goes through the approval gate; approvalPolicy on the profile decides whether that is a prompt, an automatic allow, or a refusal. The sudo password is piped via stdin for the prompt only (never visible in process list); the command itself runs with stdin at /dev/null, so it can never read the password back. Single-line only: a command containing a line break is refused, so upload a multi-line script with sftp-upload and run it by path.",
   "sftp-upload": "Upload a file to the remote server via SFTP (secure file transfer, not shell-based). Replaces an existing file at that path unconditionally — there is no overwrite flag and no way to require a new destination.",
@@ -73,7 +73,10 @@ interface Probe { stdout: string; stderr: string; replies: any[] }
  * `closeStdin` ends the pipe right after the last request instead of holding it open,
  * the way `printf ... | ssh-mcp` and the CI image smoke test drive it.
  */
-async function introspect(extra: object[] = [], { closeStdin = false } = {}): Promise<Probe> {
+async function introspect(
+  extra: object[] = [],
+  { closeStdin = false, legacyHandshake = true } = {},
+): Promise<Probe> {
   const home = await mkdtemp(join(tmpdir(), 'ssh-mcp-introspect-'));
   try {
     // The suite runs under SSH_MCP_DISABLE_MAIN=1, which the child would inherit —
@@ -96,13 +99,15 @@ async function introspect(extra: object[] = [], { closeStdin = false } = {}): Pr
     child.stdout.on('data', (d) => { stdout += d.toString(); });
     child.stderr.on('data', (d) => { stderr += d.toString(); });
 
-    child.stdin.write(
-      `${JSON.stringify({
-        jsonrpc: '2.0', id: 1, method: 'initialize',
-        params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'probe', version: '0' } },
-      })}\n`,
-    );
-    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} })}\n`);
+    if (legacyHandshake) {
+      child.stdin.write(
+        `${JSON.stringify({
+          jsonrpc: '2.0', id: 1, method: 'initialize',
+          params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'probe', version: '0' } },
+        })}\n`,
+      );
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} })}\n`);
+    }
     for (const req of extra) child.stdin.write(`${JSON.stringify(req)}\n`);
     if (closeStdin) child.stdin.end();
 
@@ -121,6 +126,15 @@ async function introspect(extra: object[] = [], { closeStdin = false } = {}): Pr
 const call = (id: number, name: string, args: object = {}) =>
   ({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } });
 
+/** The per-request `_meta` envelope a 2026-07-28 request has to carry. */
+const MODERN_META = {
+  'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+  'io.modelcontextprotocol/clientInfo': { name: 'probe', version: '0' },
+  'io.modelcontextprotocol/clientCapabilities': { elicitation: {} },
+};
+const modern = (id: number, method: string, params: object = {}) =>
+  ({ jsonrpc: '2.0', id, method, params: { ...params, _meta: MODERN_META } });
+
 describe.skipIf(!serverBuilt)('introspection without a config', () => {
   it('answers initialize and lists every tool', async () => {
     const { stderr, replies } = await introspect();
@@ -137,16 +151,11 @@ describe.skipIf(!serverBuilt)('introspection without a config', () => {
   }, 30000);
 
   /**
-   * The SDK swap must not change which protocol revisions this release serves.
-   *
-   * The hand-wired stdio transport never installs the modern handlers, so a
-   * `server/discover` on this legacy connection is answered Method not found.
-   * (Era selection for a modern client happens on its opening envelope, not on
-   * this method; the point here is that no modern surface exists at all.) The
-   * next release turns that around on purpose; this test is the one that will
-   * have to change with it.
+   * A connection that opened with `initialize` is pinned to the 2025 era, and
+   * that connection has no modern surface: `server/discover` is Method not found.
+   * The modern opening is a different handshake; see the next test.
    */
-  it('does not offer the 2026-07-28 revision yet', async () => {
+  it('does not answer server/discover on a 2025-era connection', async () => {
     const { stderr, replies } = await introspect([
       { jsonrpc: '2.0', id: 3, method: 'server/discover', params: {} },
     ]);
@@ -154,6 +163,39 @@ describe.skipIf(!serverBuilt)('introspection without a config', () => {
     const discover = replies.find((r) => r.id === 3);
     expect(discover, `no server/discover reply. stderr: ${stderr}`).toBeDefined();
     expect(discover.error?.code).toBe(-32601);
+  }, 30000);
+
+  it('offers 2026-07-28 to a modern opening, and serves tools/list on it', async () => {
+    const { stderr, replies } = await introspect(
+      [modern(1, 'server/discover'), modern(2, 'tools/list')],
+      { legacyHandshake: false },
+    );
+
+    const discover = replies.find((r) => r.id === 1);
+    expect(discover, `no server/discover reply. stderr: ${stderr}`).toBeDefined();
+    expect(discover.result?.supportedVersions).toContain('2026-07-28');
+    expect(discover.result?.capabilities?.tools).toBeDefined();
+
+    const tools = replies.find((r) => r.id === 2);
+    expect(tools, `no tools/list reply. stderr: ${stderr}`).toBeDefined();
+    expect(tools.result?.tools).toHaveLength(TOOL_COUNT);
+  }, 30000);
+
+  it('answers a modern request already read when stdin closes', async () => {
+    // The same drain the 2025 path relies on: the transport never sees EOF, the
+    // process waits for requests it has read before it cleans up.
+    const { stderr, replies } = await introspect(
+      [
+        modern(1, 'server/discover'),
+        modern(2, 'tools/list'),
+        modern(3, 'tools/call', { name: 'nope', arguments: {} }),
+      ],
+      { legacyHandshake: false, closeStdin: true },
+    );
+
+    const reply = replies.find((r) => r.id === 3);
+    expect(reply, `no tools/call reply before EOF. stderr: ${stderr}`).toBeDefined();
+    expect(reply.error?.code).toBe(-32602);
   }, 30000);
 
   it('answers an unknown tool with a JSON-RPC error, not a tool result', async () => {

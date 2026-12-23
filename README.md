@@ -318,6 +318,7 @@ user = "deploy"
 auth = "agent"                      # agent | key | password | keychain
 keyRef = "~/.ssh/id_ed25519"        # for auth=key
 keychainEntry = "ssh-mcp/prod"      # for auth=keychain (requires @napi-rs/keyring)
+# sudoKeychainEntry = "ssh-mcp/prod-sudo" # independent sudo credential (optional)
 via = "bastion"                     # ProxyJump — route through bastion profile
 group = "prod"                      # Policy tier: prod | staging | dev, or your own (see [policy])
 workdir = "/var/www"
@@ -372,7 +373,11 @@ When either mode drops output, the result ends with a line that says how much an
 from which end, per stream, for example
 `[output truncated: stdout omitted 282 characters from the start]`. Characters here
 are what the cap counts (UTF-16 code units, so an emoji counts as two), taken before
-redaction. Commands run inside a `session` do not carry this line yet.
+redaction. A command run inside a `session` is not capped by
+`commandMaxOutputBytes`; it keeps the last 2,097,152 characters the terminal
+printed, starting at a whole line, and when that drops the start the result ends
+with the same line (`stdout omitted … from the start`). There the count is of the
+terminal stream, escape sequences included.
 
 Unknown sections and keys are a startup error, not a warning, so a typo cannot
 leave you running defaults you thought you had overridden. That extends to role
@@ -517,12 +522,107 @@ The certificate file is auto-detected using OpenSSH convention (`keyRef` + `-cer
 
 1. **SSH agent** (`SSH_AUTH_SOCK`) — no key material in process memory
 2. **OS keychain** (macOS Keychain / Windows Credential Manager / Linux Secret Service) — requires `auth = "keychain"` and `@napi-rs/keyring`
-3. **Environment variables** — `SSH_MCP_PASSWORD`, `SSH_MCP_KEY`, `SSH_MCP_SUDO_PASSWORD`, or profile-specific `SSH_MCP_<NAME>_PASSWORD`
+3. **Environment variables** — `SSH_MCP_PASSWORD`, `SSH_MCP_KEY`, or profile-specific `SSH_MCP_<NAME>_PASSWORD`
 4. **Key file** — `keyRef` path or `SSH_MCP_KEY` env var
+
+Sudo credentials resolve separately from SSH authentication. A profile with
+`sudoKeychainEntry` uses that keyring entry for sudo regardless of `auth` or
+`keychainEntry`. Without a sudo keychain entry, the profile uses
+`SSH_MCP_<NAME>_SUDO_PASSWORD` first, then `SSH_MCP_SUDO_PASSWORD`.
+See [Independent sudo keychain credentials](#independent-sudo-keychain-credentials).
 
 For a profile with `sshConfigHost`, the first existing `IdentityFile` fills `keyRef` only when the profile has none and its `auth` is absent or `"key"` (see [Using ~/.ssh/config](#using-sshconfig)).
 
 **Never CLI arguments.** v2 removes `--password`, `--sudoPassword`, `--suPassword` entirely.
+
+### Independent sudo keychain credentials
+
+Set `sudoKeychainEntry = "service/account"` on a profile to obtain its sudo
+password from the native keyring (`@napi-rs/keyring`, an optional dependency).
+Both parts must be nonempty and contain no whitespace or slash. This is
+independent of `auth` and `keychainEntry`; for example, add the following to
+an existing SSH key-authenticated profile:
+
+```toml
+auth = "key"
+keyRef = "~/.ssh/id_ed25519"
+sudoKeychainEntry = "ssh-mcp/server-sudo"
+approvalPolicy = "ask-all"
+```
+
+This does not grant sudo permission: the profile's role, group, read-only
+setting and approval policy still determine whether `privileged-command`
+is allowed. With `ask-all` and `approvalGrantTtlMs = 0` in `[defaults]`,
+each permitted invocation requires a new approval.
+
+Provision the matching service/account entry in the local keyring before
+using it. Use the same keyring backend as the server (the library's default
+backend). For example, from a checkout where `@napi-rs/keyring` is installed,
+this Bash example reads a password without echoing it and supplies it to the
+library through stdin, not an environment variable or a command-line argument:
+
+```bash
+(
+  set +x
+  set +a
+  unset password
+  IFS= read -r -s -p 'Sudo password: ' password || exit 1
+  printf '\n' >&2
+  printf '%s' "$password" | node --input-type=module -e '
+    import { Entry } from "@napi-rs/keyring";
+    import { readFileSync } from "node:fs";
+    const password = readFileSync(0, "utf8");
+    if (!password || /[\r\n\0]/.test(password)) process.exit(1);
+    try {
+      await new Entry("ssh-mcp", "server-sudo").setPassword(password);
+      console.log("Sudo keychain entry saved.");
+    } catch {
+      console.error("Could not save sudo keychain entry.");
+      process.exitCode = 1;
+    }
+  '
+)
+```
+
+Run this yourself in a private terminal, not through an AI tool, and do not
+use shell tracing (`set -x`). The example writes or replaces the entry.
+
+The server fetches the password after policy, any required approval and
+quota checks, for each `privileged-command` invocation. It does not keep it
+in the connection's credential object. Updating or deleting the keyring
+entry takes effect on the next privileged invocation without restarting the
+server. If the configured entry is missing, invalid or inaccessible, the
+command fails without falling back to environment variables. Profiles that
+do not configure `sudoKeychainEntry` retain the existing sudo environment
+credential behavior.
+
+Changing `sudoKeychainEntry` itself in the config file is a policy reload. The
+connection stays open with its sessions, and the next approved privileged call
+reads the current entry. Removing the entry restores the sudo environment
+precedence on the connection that was already open. If a config reload occurs
+during a successful lookup, the call is refused with `CONFIG_RELOADED` and
+audited as a deny under the `config-reloaded` rule. Lookup failures and
+cancellations report their own errors.
+
+The password travels through the SSH exec channel's stdin, not the command
+line. Keychain-backed sudo commands use a non-PTY channel even when the
+profile requests a PTY; hosts requiring a terminal for sudo are not supported
+by this path. The privileged call's own progress and final output use the same
+best-effort redaction as environment sudo passwords. Literal masking requires a
+complete match and skips credentials shorter than four characters. Unlike an
+environment password, a keychain password is not kept on the connection, so the
+output of other commands on that profile (`run-command`, `signal-process`) is not
+checked for it: if the same password can turn up in a file those commands print,
+it reaches the client unmasked. Fragments left by a progress preview
+or output truncation can remain visible. Profiles without `sudoKeychainEntry`
+keep the existing sudo wrapper.
+
+The keyring protects stored credentials according to the OS/backend's
+security policy. It is not a security boundary against other processes
+running as the same local user, a compromised SSH host, or unrestricted
+local shell access. Passwords also exist temporarily in process memory;
+JavaScript does not guarantee their immediate erasure. The SSH MCP approval
+policy is separate from the OS keyring's own unlock/access policy.
 
 ### Reloading
 
@@ -571,7 +671,7 @@ so no tool call sees part of each. For each open connection, by profile name:
 | Changed on the profile | What happens |
 |---|---|
 | `description` | The next discovery call shows the new note (or omits it if removed). Connections and sessions stay open. |
-| `role`, `group`, `approvalPolicy`, `readOnly`, `commandQuotaPerDay`, `maxChars`, `transferMaxBytes`, `transferTimeoutMs`, `connectTimeoutMs`, or the `[policy]` section | The connection stays open; the change applies from its next command (`connectTimeoutMs` from its next login) |
+| `role`, `group`, `approvalPolicy`, `readOnly`, `commandQuotaPerDay`, `maxChars`, `transferMaxBytes`, `transferTimeoutMs`, `connectTimeoutMs`, `sudoKeychainEntry`, or the `[policy]` section | The connection stays open; the change applies from its next command (`connectTimeoutMs` from its next login, `sudoKeychainEntry` from its next approved privileged call) |
 | `workdir`, `tty`, `timeout`, `maxOutputBytes`, `outputTruncation`, `announceAgent`, `sessionMaxPerConnection`, `sessionIdleTimeoutMs`, `sessionBackgroundMaxMs` | The connection stays open; the new values apply to new sessions and commands, and the report names these fields |
 | `host`, `port`, `user`, `sshConfigHost`, `auth`, `keyRef`, `keychainEntry`, `cert`, `via`, `trustedHostKey`, `keyboardInteractive` | The connection closes with its sessions; the next call connects with the new profile |
 | the profile was removed | The connection closes with its sessions |
@@ -821,11 +921,48 @@ is read-only only for a path without one. ``
 
 A separate **forbidden** list is never allowed, whatever the role or approval
 policy: `rm -rf /`, `mkfs`, `dd of=/dev/`, `shutdown`, `curl|sh`, fork bombs,
-writes naming `/etc/cron`, `/etc/systemd` or any user's `authorized_keys`,
-`iptables -F`, and recursive `chmod 777 /` / `chown /`. A write *names* one of
-those paths when it is the remote path of an upload tool, the target of a shell
-redirect, or a destination of `tee`, `cp`, `mv`, `install` or `dd of=` — in any
-spelling the path readings above resolve. The two `/etc` families match by
+writes naming `/etc/cron`, `/etc/systemd` or any user's `authorized_keys` or
+`authorized_keys2`, `iptables -F`, and recursive `chmod 777 /` / `chown /`. A
+write *names* one of those paths when it is the remote path of an upload tool,
+the target of a shell redirect, or a destination of `tee`, `cp`, `mv`, `install`
+or `dd of=` — in any spelling the path readings above resolve. The destination
+of `cp`, `mv` and `install` is every word that can be one: a `-t` directory in
+any spelling (`-vt DIR`, `--targ=DIR`), or the last operand, read with the
+options of GNU and BSD both, so where an option takes a value on one system and
+not on the other (`cp -S`), both readings count. On top of those
+readings, a relative or `~` path is also read from the shallowest home directory
+a host has, one level below the root (`/root`), since both start from the
+login's home: `../etc/cron.d/x`, `../../../../etc/cron.d/x` and
+`~/../etc/cron.d/x` are refused, `etc/cron.d/x` and `~/etc/cron.d/x` are not.
+From a deeper home a climb like `../etc/systemd/x` names another file, and it is
+refused anyway; spell such a path absolutely. The match ignores case, as a
+Windows target or a case-insensitive filesystem would. A write on a command line
+is also read with its braces expanded and `$'...'` and `$"..."` decoded, by the
+rules of bash and zsh, and by both where the two differ: `{cp,k}
+/root/.ssh/authorized_keys` is read as a `cp`, and `bash -c {"tee
+/etc/cron.d/x",}` as the command it runs. This is a reading of the text, not a
+shell: a spelling neither rule set here covers is still judged by class and
+approval. A quoted brace is text to every shell,
+and a target with one is refused as if it were not quoted. The text of a
+here-document is searched for such a write as well, whichever command reads it,
+unless `cat` or `tee` only puts it in a file named without a variable, and
+even then a script handed to `bash -c` may be refused for it. A glob (`*`, `?`,
+`[...]`) is refused when the part of the path that names one of these targets
+could match it, as in `/e?c/cron.d` or `~/.ssh/authorized_key[s]`. What is inside
+a bracket is not read, it counts as any one character: `authorized_key[0-9]` is
+refused too. The name is taken in either case and with a leading dot, a glob
+segment that can be `.` or `..` (`.*`, `.?`) is also read as each, and a whole
+`**` segment is read as any number of directories. Because `nullglob` drops a
+glob that matches nothing, the word before a trailing glob of `cp`, `mv` or
+`install` counts as a destination as well. A source that is a glob can be any
+name, so copying one straight into `/etc` or `.ssh` (`cp conf/* /etc/`) is
+refused; `cp conf/*.conf /etc/` is not. A command whose brace expansion or nested
+commands are too large to read is refused rather than guessed at, whether or not
+it writes, and so is a write with a very long list of paths to check. The limit is
+an amount of work that grows with the command, not a count of words.
+A number range costs almost nothing however long it is (`img{1..15000}.jpg`): it
+is read by its ends and its one-digit values. An upload tool's remote path is not
+expanded by anything, so it is checked as written. The two `/etc` families match by
 prefix, so `/etc/crontab` is covered along with everything under `/etc/cron.d`,
 and a sibling that merely starts like the directory (say `/etc/cronography`) is
 refused too — the fail-closed direction. Writes spelled any other way (`sed -i`,
@@ -891,14 +1028,15 @@ whether a person answered the client's prompt: "Always allow" on `destructive-co
 makes that profile behave like `auto`. Use it where the alternative would be `auto`, not
 in place of a client that can show the prompt.
 
-**Behind an MCP gateway or proxy.** The `ask-*` modes need the server's elicitation request
-to reach the client. A gateway that cannot relay it refuses every gated command with
-`APPROVAL_UNAVAILABLE`, even when the client behind it supports elicitation; stateless
-gateways that carry an elicitation only on protocol `2026-07-28` are one case, since this
-server speaks `2025-11-25` ([#348](https://github.com/tufantunc/ssh-mcp/issues/348)).
-`client-tool` works there, because only the tool call has to cross the gateway: keep
-**ask** on the tools above in the agent's own client. A lock in the gateway on the same
-tools adds a layer; it does not replace that prompt.
+**Behind an MCP gateway or proxy.** The `ask-*` modes need a way to carry the question to
+the client. On `2025-11-25` that is a server-to-client elicitation request; a gateway that
+cannot hold one open refuses every gated command with `APPROVAL_UNAVAILABLE`. On
+`2026-07-28` the question travels back as an `input_required` result and the client retries
+the call with the answer, so a stateless gateway that relays that flow works without
+`client-tool` ([#348](https://github.com/tufantunc/ssh-mcp/issues/348)). For a client that
+cannot show an elicitation prompt at all, `client-tool` remains the option: keep **ask** on
+the tools above in the agent's own client. A lock in the gateway on the same tools adds a
+layer; it does not replace that prompt.
 
 ### Approval Grants (just-in-time)
 
@@ -919,15 +1057,26 @@ makes destructive commands safe, so turning it on should be a decision.
 
 #### Answering the prompt
 
-Approval goes through the MCP elicitation request, so what you see is your
-client's dialog. Accepting it approves the command — there is no second field to
-fill in.
+Approval goes through MCP elicitation, so what you see is your client's dialog.
+On `2025-11-25` the server sends an elicitation request; on `2026-07-28` the tool
+call returns an `input_required` result, and your client shows the prompt and
+retries the call with your answer. Either way, accepting approves the command —
+there is no second field to fill in.
 
-You have **10 minutes** to answer. Past that the request expires and the command
-is refused rather than left pending, and the refusal says so; the prompt may
-still be open in your client, in which case run the command again once you are
-ready. If your client does not support elicitation at all, every command requiring approval is refused with `APPROVAL_UNAVAILABLE` naming that cause —
-approval fails closed by design. See [client-tool](#clients-without-elicitation-client-tool) for the opt-in alternative.
+You have **10 minutes** to answer. Past that the command is refused rather than
+left pending, and the refusal says so; the prompt may still be open in your
+client, in which case run the command again once you are ready. On `2026-07-28`
+an answer counts once, for the exact call it was asked about: a replayed answer,
+or one that arrives after a config reload, is refused with `APPROVAL_UNAVAILABLE`.
+An answer that comes back after the 10 minutes, or after the server restarted,
+is rejected by the SDK with a `-32602` error before the command is looked at.
+Running the command again asks again.
+
+If your client does not support elicitation at all — or, on `2026-07-28`, does
+not declare form elicitation in its request — every command requiring approval
+is refused with `APPROVAL_UNAVAILABLE` naming that cause: approval fails
+closed by design. For such a client, see
+[`client-tool`](#clients-without-elicitation-client-tool).
 
 ### Command Quota
 
@@ -1247,7 +1396,7 @@ Secrets are **never** passed as CLI arguments. A flag not in this table is refus
 | `--approvalGrantTtl` | 0 (off) | Auto-approve an identical command for this many ms after approval |
 | `--auditEntropyScan` | false | Enable entropy-based secret scanning in audit |
 | `--auditTamperEvident` | false | Enable hash-chained tamper-evident audit log |
-| `--otelEndpoint` | — | OTLP/HTTP endpoint for OpenTelemetry traces |
+| `--otelEndpoint` | — | OTLP/HTTP endpoint for OpenTelemetry traces: the collector's base URL (`http://collector:4318`); `/v1/traces` is appended unless the value already ends with it, and a trailing slash is ignored |
 | `--otelServiceName` | ssh-mcp | Service name reported on trace spans |
 | `--dumpToolHashes` | — | Print SHA-256 hashes of the tool descriptions and exit |
 

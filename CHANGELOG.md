@@ -1,5 +1,47 @@
 # ssh-mcp
 
+## 2.35.0
+
+### Minor Changes
+
+- [`dcde162`](https://github.com/tufantunc/ssh-mcp/commit/dcde1620111621586406fa0a16e226a732f9a26f) Thanks [@tufantunc](https://github.com/tufantunc)! - The never-allowed write list now reads a write on a command line with its expansions made. Braces are expanded and `$'...'` is decoded by the rules of bash and zsh, by both where they differ, whether they spell the target, the command or the program handed to `bash -c`, and a glob (`*`, `?`, `[...]`, a recursive `**`) is refused when the part of the path that names `/etc/cron`, `/etc/systemd` or an `authorized_keys` file could match it. The destination of `cp`, `mv` and `install` is every word that can be one under GNU's or BSD's options. Where a reading is uncertain the command is refused, so a few harmless spellings are too, such as `authorized_key[0-9]` or `cp conf/* /etc/`. A command whose brace expansion or nested commands take more work to read than the limit allows is refused too, whether or not it writes; a number range such as `{1..15000}` does not count. That limit also bounds how long one command can keep the server busy before it is approved. An upload tool's remote path is still checked as written, since nothing expands it.
+
+### Patch Changes
+
+- [#391](https://github.com/tufantunc/ssh-mcp/pull/391) [`1913f79`](https://github.com/tufantunc/ssh-mcp/commit/1913f79aa129838c6b8ccee6653f3fd777a8ea88) Thanks [@i3laze](https://github.com/i3laze)! - The `open-session` and `run-command` descriptions now say how to start one command on several profiles at nearly the same time. `run-command` waits for its command and carries `destructiveHint`, so a client such as Claude Code runs several such calls one after another even when they are sent together; on a slow host (a Dell iDRAC answers `racadm` in about 15 s) two "simultaneous" resets ended up 15 s apart. A background `open-session` returns as soon as its command has started, so opening one per profile back to back starts them about a second apart. The `open-session` description also says that a background session is removed with its output as soon as its command exits, so the outcome of a short command has to be checked with a separate command.
+
+- [#389](https://github.com/tufantunc/ssh-mcp/pull/389) [`cd9118c`](https://github.com/tufantunc/ssh-mcp/commit/cd9118c3d7cc2531940fac7d95195e495fef382c) Thanks [@tufantunc](https://github.com/tufantunc)! - A command run inside a session whose output passes the session buffer (the last 2,097,152 characters) now ends with the same `[output truncated: stdout omitted … characters from the start]` line plain commands have carried since 2.32.0, and what it keeps starts at a whole line. Such a run also no longer waits for its timeout when the shell's working directory is long: the end of the command was missed once the buffer had been trimmed.
+
+## 2.34.0
+
+### Minor Changes
+
+- [#353](https://github.com/tufantunc/ssh-mcp/pull/353) [`7b6b944`](https://github.com/tufantunc/ssh-mcp/commit/7b6b944cd96ceefda31864f288f387442b59df68) Thanks [@fviolence](https://github.com/fviolence)! - Add optional per-profile `sudoKeychainEntry` support, independent of SSH authentication. Each authorized privileged call resolves the configured entry at execution time. The entry takes precedence over `SSH_MCP_<NAME>_SUDO_PASSWORD` and `SSH_MCP_SUDO_PASSWORD`. A lookup failure stops the call before execution. The lookup is bounded and cancellable, and the credential is delivered over non-PTY stdin. The privileged call's progress and final output use the shared best-effort redactor, whose literal masking requires a complete match of at least four characters; output of other commands on the profile is not checked for the keychain password.
+  
+  Adding, rotating, or removing the entry on reload keeps the connection and its sessions open. Removing it restores the per-profile then global sudo environment precedence on the existing connection. If a config reload occurs during a successful lookup, the call is refused with `CONFIG_RELOADED` and audited as a deny. Lookup failures and cancellations report their own errors.
+  
+  A missing entry and an unusable stored value (empty, or containing a line break or NUL byte) are refused with different messages. For every profile, a sudo password is no longer written to a channel whose request was cancelled while the channel was opening.
+  
+  The SSH authentication and sudo paths share `service/account` parsing. SSH authentication keeps its historical component defaults.
+
+- [#388](https://github.com/tufantunc/ssh-mcp/pull/388) [`e21b459`](https://github.com/tufantunc/ssh-mcp/commit/e21b459f0c85dd3e435394132e8dc68ef7070329) Thanks [@tufantunc](https://github.com/tufantunc)! - The never-allowed write list now refuses writes to `authorized_keys2`, which OpenSSH's default `AuthorizedKeysFile` also reads, and reads a relative or `~` path from the shallowest home directory a host has (`/root`), so a path that climbs out of the home to `/etc/cron` or `/etc/systemd` (`../etc/cron.d/x`, `~/../etc/systemd/system/x.service`) is refused like its absolute spelling. A relative path that climbs to a same-named directory elsewhere (`../etc/systemd/x` after `cd /srv/app/build`) is refused too, with no override; write it with an absolute path. The `authorized_keys` refusal now reads "writing to any user's authorized_keys or authorized_keys2". Thanks to @mrAndreyIsachenko for the report.
+
+### Patch Changes
+
+- [#386](https://github.com/tufantunc/ssh-mcp/pull/386) [`8649c7a`](https://github.com/tufantunc/ssh-mcp/commit/8649c7ac58ffdaceca0e6b65ac52945bcf217230) Thanks [@HeyImBG](https://github.com/HeyImBG)! - `--otelEndpoint` with a trailing slash (`http://collector:4318/`) no longer exports traces to `//v1/traces`, which a collector answers with a redirect or a 404. An endpoint that already ends in `/v1/traces` is used as it is.
+
+## 2.33.0
+
+### Minor Changes
+
+- [#379](https://github.com/tufantunc/ssh-mcp/pull/379) [`57b4e6d`](https://github.com/tufantunc/ssh-mcp/commit/57b4e6d5375ba4eed3afc7ec6f52b1470d1b492d) Thanks [@glanzel](https://github.com/glanzel)! - The server now serves protocol revision `2026-07-28` alongside `2025-11-25`. A client that opens with a modern envelope gets `server/discover`, and a destructive or privileged command is now asked about with an `input_required` result instead of a server-to-client elicitation request. The 2025-era path keeps `elicitInput()` unchanged. Clients that pool a stdio server per protocol revision can now share one process.
+  
+  An approval is bound to the exact call it was asked for. The client receives a signed, single-use nonce in `requestState`; the fingerprint of the tool, profile, command as shown, resource and execution flags stays on the server. The nonce expires after ten minutes, is bound to the request method and, over HTTP, to a hash of the bearer token it authenticated with, and is consumed when the answer arrives. A retry with different arguments gets a new prompt while the earlier nonce still approves only the call it was minted for; an expired, replayed or invalidated answer refuses the command. A config reload between prompt and answer invalidates it too. An expired or tampered `requestState` is refused by the SDK's verification seam with `-32602` before the handler runs; the pending round is audited, but that retry is not a second record. If a client answers in a shape the SDK cannot read (a wrapped `{method, result}` entry), the prompt is re-issued without consuming the approval. A retry that carries no answer under the prompt's key, or a non-elicitation result there, is refused with `APPROVAL_UNAVAILABLE`, as the 2025-era path reports a malformed reply, not as `APPROVAL_DENIED`.
+  
+  The pending round is now audited with `decision: require-approval` and no exit code, so a client that never answers leaves a record. A modern client whose request does not declare form elicitation is refused with `APPROVAL_UNAVAILABLE`, audited as before, instead of receiving a result the SDK would reject with `-32021`.
+  
+  HTTP requests on `2026-07-28` are sessionless by design. Quotas (already process-wide), approval grants and pending approvals are therefore shared across the process for the modern path; the 2025-era sessionful path keeps its current per-session grants. The HMAC key and pending table are per process: a restart or a second instance invalidates pending approvals, which fails closed. At most 1024 approvals may be pending; when the table is full a new prompt is refused with `APPROVAL_UNAVAILABLE` rather than evicting one that may still be open.
+
 ## 2.32.0
 
 ### Minor Changes
