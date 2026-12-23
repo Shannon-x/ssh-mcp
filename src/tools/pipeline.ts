@@ -1,10 +1,13 @@
-import type { McpServer, ServerContext } from '@modelcontextprotocol/server';
+import type { InputRequiredResult, McpServer, ServerContext } from '@modelcontextprotocol/server';
 import { tracer } from '../observability/tracer.js';
 import type { ConnectionRegistry } from '../ssh/connection-registry.js';
 import type { PolicyEngine, PolicyResource } from '../policy/engine.js';
 import type { AuditStore } from '../audit/store.js';
 import { sanitizeCommand } from '../guard/sanitizer.js';
+import { KeychainLookupCancelledError, resolveSudoKeychainPassword } from '../config/credential-resolver.js';
+import { OperatorError } from '../errors.js';
 import { requestApproval } from '../guard/elicitation.js';
+import { ApprovalState } from '../guard/approval-state.js';
 import { commandOutput, type ToolResult } from './results.js';
 import { CommandQuota } from '../policy/quota.js';
 import { formatReadOnlyRejection } from '../policy/classifier.js';
@@ -62,6 +65,18 @@ export class PolicyRefusedError extends Error {
   }
 }
 
+/**
+ * Thrown when the gate has asked for approval and the handler must hand the
+ * question to the client instead of running the command. The registration
+ * wrapper (`gatedTool`) turns it into the tool's return value.
+ */
+export class ApprovalPendingError extends Error {
+  constructor(readonly result: InputRequiredResult) {
+    super('approval pending');
+    this.name = 'ApprovalPendingError';
+  }
+}
+
 export interface ToolDeps {
   server: McpServer;
   registry: ConnectionRegistry;
@@ -91,6 +106,20 @@ export interface ToolDeps {
    * that build a single tool layer, where a quota of its own is the same thing.
    */
   quota?: CommandQuota;
+  /**
+   * The one approval-grant store the modern per-request servers share. Legacy HTTP
+   * keeps its current per-session store (the default when this is absent), and stdio
+   * has one server per connection, where the two are the same thing.
+   */
+  grants?: ApprovalGrants;
+  /**
+   * The process-wide pending-approval state: signed nonces and the fingerprints they
+   * were minted for. It must be the same object the McpServer was given as
+   * `requestState.verify`; `createServerFactory` (src/server-factory.ts) builds both
+   * from one instance and is how main() makes every server. Absent, the pipeline
+   * makes its own, which only a test that drives the pipeline directly wants.
+   */
+  approvalState?: ApprovalState;
 }
 
 /**
@@ -144,7 +173,12 @@ export const CLIENT_TOOL_APPROVER = 'client-tool-consent';
 
 const registryQuotas = new WeakMap<ConnectionRegistry, CommandQuota>();
 
-export function createPipeline({ server, registry, policy, audit, quota: suppliedQuota }: ToolDeps) {
+export function createPipeline({
+  server, registry, policy, audit,
+  quota: suppliedQuota,
+  grants: sharedGrants,
+  approvalState = new ApprovalState(),
+}: ToolDeps) {
   let quota = suppliedQuota ?? registryQuotas.get(registry);
   if (!quota) {
     quota = new CommandQuota();
@@ -153,7 +187,7 @@ export function createPipeline({ server, registry, policy, audit, quota: supplie
   const commandQuota = quota;
   // Both read live: a reload changes the TTL, and moves the generation that retires
   // every grant given under the rules before it.
-  const grants = new ApprovalGrants(
+  const grants = sharedGrants ?? new ApprovalGrants(
     () => registry.currentDefaults().approvalGrantTtlMs,
     () => registry.generation,
   );
@@ -167,6 +201,10 @@ export function createPipeline({ server, registry, policy, audit, quota: supplie
     toolName: string,
     resource: PolicyResource = {},
     synthetic = false,
+    ctx: ServerContext | undefined,
+    toolCtx: ToolContext,
+    session?: string,
+    approvalExtra?: Record<string, unknown>,
   ) {
     const span = tracer.startSpan('policy.evaluate');
     span.setAttribute('tool.name', toolName);
@@ -246,7 +284,29 @@ export function createPipeline({ server, registry, policy, audit, quota: supplie
           return { conn, evaluation, approver: 'jit-grant' };
         }
 
-        const approval = await requestApproval(server, command, conn.profile.name, evaluation);
+        const approval = await requestApproval(
+          server,
+          ctx as ServerContext,
+          command,
+          conn.profile.name,
+          evaluation,
+          {
+            state: approvalState,
+            generation: genAtEval,
+            fingerprint: {
+              tool: toolName,
+              profile: conn.profile.name,
+              command,
+              resource,
+              session,
+              extra: approvalExtra,
+            },
+          },
+        );
+        if ('pending' in approval) {
+          await auditPending(toolCtx, conn.profile.name, command, evaluation);
+          throw new ApprovalPendingError(approval.pending);
+        }
         if (!approval.approved) {
           // Two different failures used to share one message. "User did not
           // approve" is true when the user declined and a lie when the client
@@ -355,12 +415,29 @@ export function createPipeline({ server, registry, policy, audit, quota: supplie
     return { evaluation: current, generation: genAtRecheck };
   }
 
+  /**
+   * The record for a gated command that was asked about but not answered yet.
+   *
+   * Without it, a client that receives `input_required` and never comes back
+   * leaves no trace that a destructive command was requested. There is no exit
+   * code and no approver: nothing ran and nobody has said yes.
+   */
+  async function auditPending(
+    ctx: ToolContext,
+    profileName: string,
+    command: string,
+    evaluation: PolicyEvaluation,
+  ) {
+    await auditResult(ctx, profileName, command, evaluation, undefined);
+  }
+
   async function auditResult(
     ctx: ToolContext,
     profileName: string,
     command: string,
     evaluation: PolicyEvaluation,
-    result: CommandResult | { error: string },
+    /** Absent for a pending round: nothing ran, so there is no result to record. */
+    result: CommandResult | { error: string } | undefined,
     approver?: string,
   ) {
     await audit.record({
@@ -377,9 +454,9 @@ export function createPipeline({ server, registry, policy, audit, quota: supplie
       binary: evaluation.binary,
       decision: evaluation.decision,
       ruleId: evaluation.ruleId,
-      exitCode: 'exitCode' in result ? result.exitCode : undefined,
-      durationMs: 'durationMs' in result ? result.durationMs : undefined,
-      error: 'error' in result ? result.error : undefined,
+      exitCode: result && 'exitCode' in result ? result.exitCode : undefined,
+      durationMs: result && 'durationMs' in result ? result.durationMs : undefined,
+      error: result && 'error' in result ? result.error : undefined,
       approver,
     });
   }
@@ -443,6 +520,13 @@ export function createPipeline({ server, registry, policy, audit, quota: supplie
     /** Sanitized (and wrapped, where applicable) command actually being run. */
     command: string;
     profileName: string;
+    /**
+     * The decision the call was allowed and approved under, handed down because the
+     * sudo credential lookup awaits after the gate and a reload there must be
+     * refused against this evaluation (the `config-reloaded` audit rule), not a
+     * fresh one.
+     */
+    evaluation: PolicyEvaluation;
     onProgress?: (bytes: number, tail: string) => void;
     abortSignal?: AbortSignal;
     /**
@@ -494,6 +578,11 @@ export function createPipeline({ server, registry, policy, audit, quota: supplie
      * compose, and OPA's `resource` gains it (#230).
      */
     resource?: PolicyResource;
+    /**
+     * Execution flags that change what runs but are not in the prompt text, so
+     * the approval fingerprint can bind them too (`tty`, `ttlMs`).
+     */
+    approvalExtra?: Record<string, unknown>;
   }
 
   /**
@@ -540,6 +629,7 @@ export function createPipeline({ server, registry, policy, audit, quota: supplie
 
       const { conn, evaluation, approver } = await checkPolicyAndApprove(
         effective, profileName, opts.toolName, opts.resource, opts.synthetic ?? false,
+        opts.mcpCtx, ctx, opts.session, opts.approvalExtra,
       );
       state.evaluation = evaluation;
       state.approver = approver;
@@ -584,7 +674,7 @@ export function createPipeline({ server, registry, policy, audit, quota: supplie
 
       const { audited, output } = await run({
         conn, command: effective, profileName, onProgress, abortSignal,
-        refineCommand,
+        refineCommand, evaluation,
       });
 
       // `state.command`, not `effective`: identical unless the handler refined
@@ -593,22 +683,77 @@ export function createPipeline({ server, registry, policy, audit, quota: supplie
       await auditResult(ctx, profileName, state.command, evaluation, audited, approver);
       return output;
     } catch (err: any) {
+      // A pending approval is not a failure: nothing ran and nothing was denied.
+      // The registration wrapper turns it into the input_required result.
+      if (err instanceof ApprovalPendingError) throw err;
       await auditFailure(ctx, profileName, state, opts.failureClass, err);
       throw err;
     }
   }
 
-  /** Run a command over the connection and report it verbatim to the client. */
-  function execAndReport(opts: { stdin?: string } = {}) {
+  /** Run a command over the connection and report it to the client. */
+  function execAndReport(opts: { sudo?: boolean } = {}) {
     return async (rt: RunContext) => {
-      // The sudo password is the one secret that can plausibly end up in this
-      // output (GHSA-9m75-x2ch-j4jr): it is written onto the very channel the
-      // command reads. Scrub it here whatever the exec path was, from the
-      // progress notifications as well as from the result.
-      const sudoPassword = rt.conn.getSudoPassword?.();
+      // This callback runs only after policy, approval and quota checks. Do
+      // not fetch an independent sudo credential when opening the connection.
+      const keychainBacked = opts.sudo && rt.conn.profile.sudoKeychainEntry !== undefined;
+      const generation = registry.generation;
+      // Keychain path only: a profile without the entry keeps exec's own handling
+      // of an already-aborted request (its error text and audit record unchanged).
+      if (keychainBacked && rt.abortSignal?.aborted) {
+        throw new Error('Privileged command cancelled before execution.');
+      }
+      const sudoPassword = keychainBacked
+        ? await resolveSudoKeychainPassword(rt.conn.profile, rt.abortSignal).catch((err) => {
+            // A request cancelled while the lookup is pending must settle with the
+            // same established outcome as the post-lookup abort check below; the
+            // resolver's cancellation sentinel maps to exactly that error.
+            if (err instanceof KeychainLookupCancelledError) {
+              throw new Error('Privileged command cancelled before execution.');
+            }
+            throw err;
+          })
+        : rt.conn.getSudoPassword?.();
+      if (keychainBacked && !sudoPassword) {
+        // The resolver either returns a password or throws an OperatorError naming
+        // the profile and entry; this is the contract's edge, and it fails closed
+        // without executing.
+        throw new OperatorError(
+          `Sudo keychain credential unavailable for profile "${rt.profileName}", ` +
+          `entry "${rt.conn.profile.sudoKeychainEntry}".`,
+        );
+      }
+      // The keychain lookup introduces a new await after the approval gate.
+      // Reject instead of applying an old decision to a newly loaded profile: the
+      // existing CONFIG_RELOADED refusal, so the audit records the deny under the
+      // config-reloaded rule. Neither executed nor re-prompted within this call.
+      if (keychainBacked && registry.generation !== generation) {
+        throw new PolicyRefusedError(
+          'CONFIG_RELOADED: The configuration was reloaded while this command awaited its ' +
+          'sudo keychain credential lookup, and the approval does not carry over to the ' +
+          'new rules; retry the call.',
+          {
+            ...rt.evaluation,
+            decision: 'deny',
+            ruleId: 'config-reloaded',
+            // Fixed: the decided evaluation's reason may quote the old config.
+            reason: 'The configuration was reloaded while the sudo credential was being looked up; the command was not run.',
+          },
+        );
+      }
+      if (keychainBacked && rt.abortSignal?.aborted) {
+        throw new Error('Privileged command cancelled before execution.');
+      }
+      const sendsPassword = Boolean(opts.sudo && sudoPassword);
       const literalSecrets = sudoPassword ? [sudoPassword] : undefined;
       const audited = await rt.conn.exec(rt.command, {
-        stdin: opts.stdin,
+        stdin: sendsPassword ? sudoPassword + '\n' : undefined,
+        // Do not request a PTY for the credential path: terminal echo and line
+        // discipline are inappropriate for a password pipe.
+        ...(keychainBacked ? { noPty: true } : {}),
+        // Upstream's redaction (#354) covers this path end to end: the
+        // connection scrubs these literals from the progress tail, and
+        // commandOutput below scrubs them from the result.
         onProgress: rt.onProgress,
         literalSecrets,
         abortSignal: rt.abortSignal,
